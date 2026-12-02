@@ -27,7 +27,6 @@ const HeroImage: React.FC = () => (
         ease: "easeInOut" 
       }}
     />
-    <div className="lp-hero-glow" style={{ top: '50%', left: '50%', transform: 'translate(-50%, -50%)', width: '80%', height: '80%' }} />
   </motion.div>
 );
 
