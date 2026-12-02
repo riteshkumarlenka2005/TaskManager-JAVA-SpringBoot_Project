@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import api from '../services/api';
-import { downloadHtml } from '../services/htmlExporter';
+import { downloadHtml, downloadHtmlZip } from '../services/htmlExporter';
 import type { Block, Document as DocType } from '../types';
 import {
   ArrowLeft,
@@ -29,6 +29,7 @@ import {
   AlertCircle,
   FileCode2,
   FileText,
+  Archive,
 } from 'lucide-react';
 import TextBlock from '../components/editor/TextBlock.tsx';
 import ImageBlock from '../components/editor/ImageBlock.tsx';
@@ -71,6 +72,7 @@ const DocumentEditorPage: React.FC = () => {
   const [showBlockMenu, setShowBlockMenu] = useState<number | null>(null);
   const [exporting, setExporting] = useState(false);
   const [exportingHtml, setExportingHtml] = useState(false);
+  const [exportingZip, setExportingZip] = useState(false);
   const contentRef = useRef<HTMLDivElement>(null);
   const autoSaveTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
@@ -312,6 +314,15 @@ const DocumentEditorPage: React.FC = () => {
     }
   };
 
+  const handleExportHtmlZip = async () => {
+    setExportingZip(true);
+    try {
+      await downloadHtmlZip(title, blocks);
+    } finally {
+      setExportingZip(false);
+    }
+  };
+
   if (loading) {
     return (
       <div className="flex items-center justify-center py-20">
@@ -376,6 +387,17 @@ const DocumentEditorPage: React.FC = () => {
           >
             {exportingHtml ? <Loader2 className="w-4 h-4 animate-spin" /> : <FileCode2 className="w-4 h-4" />}
             HTML
+          </motion.button>
+          <motion.button
+            whileHover={{ scale: 1.05 }}
+            whileTap={{ scale: 0.95 }}
+            onClick={handleExportHtmlZip}
+            disabled={exportingZip}
+            className="btn-outline"
+            title="Export lossless HTML + Media ZIP (no base64 bloat, smaller size)"
+          >
+            {exportingZip ? <Loader2 className="w-4 h-4 animate-spin" /> : <Archive className="w-4 h-4" />}
+            ZIP
           </motion.button>
           <motion.button
             whileHover={{ scale: 1.05 }}

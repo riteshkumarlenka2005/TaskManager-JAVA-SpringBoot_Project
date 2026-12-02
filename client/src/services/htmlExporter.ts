@@ -1,43 +1,149 @@
 import type { Block, TableCell, ChecklistItem, CalloutType } from '../types';
+import {
+  createZipBlob,
+  optimizeDataUriLossless,
+  parseDataUri,
+  stripLosslessMetadata,
+  type ZipEntryInput,
+} from './mediaOptimizer';
+
+interface MediaResolver {
+  resolve: (uri: string) => { srcAttr: string; extraAttr?: string };
+}
 
 /**
  * Generates a self-contained HTML file from document blocks.
- * All media (images, audio, video, drawings) are embedded as base64 data URIs.
+ * Media is losslessly optimized (metadata stripped) and deduplicated when repeated.
  */
 export function generateHtml(title: string, blocks: Block[]): string {
-  const bodyContent = blocks.map((block) => renderBlock(block)).join('\n');
+  // Count occurrences of data URIs so duplicates are embedded only once
+  const uriCounts = new Map<string, number>();
+  const optimizedBlocks = blocks.map((block) => optimizeBlockMedia(block, uriCounts));
 
-  return `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>${escapeHtml(title)}</title>
-  <style>${getEmbeddedStyles()}</style>
-</head>
-<body>
-  <div class="document">
-    <h1 class="doc-title">${escapeHtml(title)}</h1>
-    ${bodyContent}
-  </div>
-</body>
-</html>`;
+  const dedupedIds = new Map<string, string>();
+  const dedupedPayload: Record<string, string> = {};
+  let nextDedupId = 0;
+
+  const resolver: MediaResolver = {
+    resolve(uri: string) {
+      if (uri.startsWith('data:') && (uriCounts.get(uri) || 0) > 1) {
+        let id = dedupedIds.get(uri);
+        if (!id) {
+          id = `m${nextDedupId++}`;
+          dedupedIds.set(uri, id);
+          dedupedPayload[id] = uri;
+        }
+        return { srcAttr: '', extraAttr: ` data-media-id="${id}"` };
+      }
+      return { srcAttr: uri };
+    },
+  };
+
+  const bodyContent = optimizedBlocks
+    .map((block) => renderBlock(block, resolver))
+    .filter(Boolean)
+    .join('');
+
+  const dedupScript =
+    nextDedupId > 0
+      ? `<script>(function(){var m=${JSON.stringify(dedupedPayload)};document.querySelectorAll('[data-media-id]').forEach(function(el){var u=m[el.getAttribute('data-media-id')];if(!u)return;el.setAttribute('src',u);if(el.tagName==='SOURCE'&&el.parentElement&&el.parentElement.load){el.parentElement.load();}});})();</script>`
+      : '';
+
+  return buildHtmlDocument(title, bodyContent, dedupScript);
 }
 
-function renderBlock(block: Block): string {
+/**
+ * Generates a lossless ZIP bundle containing index.html and raw binary files
+ * in media/, eliminating the ~33% base64 size overhead with zero quality loss.
+ */
+export async function generateHtmlZipBlob(title: string, blocks: Block[]): Promise<Blob> {
+  const assetMap = new Map<string, string>();
+  const entries: ZipEntryInput[] = [];
+  let assetIndex = 1;
+
+  const resolver: MediaResolver = {
+    resolve(uri: string) {
+      if (!uri.startsWith('data:')) {
+        return { srcAttr: uri };
+      }
+
+      const existingPath = assetMap.get(uri);
+      if (existingPath) {
+        return { srcAttr: existingPath };
+      }
+
+      const parsed = parseDataUri(uri);
+      if (!parsed) {
+        return { srcAttr: uri };
+      }
+
+      const cleanBytes = stripLosslessMetadata(parsed.bytes, parsed.mimeType);
+      const relPath = `media/asset-${assetIndex++}.${parsed.extension}`;
+      assetMap.set(uri, relPath);
+      entries.push({
+        path: relPath,
+        data: cleanBytes,
+        compress: parsed.extension === 'svg',
+      });
+      return { srcAttr: relPath };
+    },
+  };
+
+  const bodyContent = blocks
+    .map((block) => renderBlock(block, resolver))
+    .filter(Boolean)
+    .join('');
+
+  const html = buildHtmlDocument(title, bodyContent);
+  const htmlBytes = new TextEncoder().encode(html);
+  entries.unshift({
+    path: 'index.html',
+    data: htmlBytes,
+    compress: true,
+  });
+
+  return createZipBlob(entries);
+}
+
+function optimizeBlockMedia(block: Block, uriCounts: Map<string, number>): Block {
+  if (block.type === 'drawing') {
+    const raw = (block.data.dataUrl as string) || '';
+    if (!raw) return block;
+    const optimized = optimizeDataUriLossless(raw);
+    uriCounts.set(optimized, (uriCounts.get(optimized) || 0) + 1);
+    return optimized === raw ? block : { ...block, data: { ...block.data, dataUrl: optimized } };
+  }
+
+  if (block.type === 'image' || block.type === 'video' || block.type === 'audio') {
+    const raw = (block.data.url as string) || '';
+    if (!raw) return block;
+    const optimized = block.type === 'image' ? optimizeDataUriLossless(raw) : raw;
+    uriCounts.set(optimized, (uriCounts.get(optimized) || 0) + 1);
+    return optimized === raw ? block : { ...block, data: { ...block.data, url: optimized } };
+  }
+
+  return block;
+}
+
+function buildHtmlDocument(title: string, bodyContent: string, footerScript = ''): string {
+  const safeTitle = escapeHtml(title || 'Untitled Document');
+  return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"><title>${safeTitle}</title><style>${minifyCss(getEmbeddedStyles())}</style></head><body><div class="document"><h1 class="doc-title">${safeTitle}</h1>${bodyContent}</div>${footerScript}</body></html>`;
+}
+
+function renderBlock(block: Block, resolver: MediaResolver): string {
   switch (block.type) {
     case 'text':
       return renderTextBlock(block);
     case 'heading':
       return renderHeadingBlock(block);
     case 'image':
-      return renderImageBlock(block);
+      return renderImageBlock(block, resolver);
     case 'video':
-      return renderVideoBlock(block);
+      return renderVideoBlock(block, resolver);
     case 'audio':
-      return renderAudioBlock(block);
+      return renderAudioBlock(block, resolver);
     case 'drawing':
-      return renderDrawingBlock(block);
+      return renderDrawingBlock(block, resolver);
     case 'table':
       return renderTableBlock(block);
     case 'code':
@@ -65,46 +171,39 @@ function renderHeadingBlock(block: Block): string {
   const level = (block.data.level as number) || 1;
   const html = (block.data.html as string) || '';
   const text = (block.data.text as string) || '';
-  const tag = `h${Math.min(level + 1, 4)}`; // h2, h3, h4 (h1 is doc title)
+  const tag = `h${Math.min(level + 1, 4)}`;
   return `<${tag} class="block block-heading">${html || escapeHtml(text)}</${tag}>`;
 }
 
-function renderImageBlock(block: Block): string {
+function renderImageBlock(block: Block, resolver: MediaResolver): string {
   const url = (block.data.url as string) || '';
   const caption = (block.data.caption as string) || '';
   if (!url) return '';
-  return `<figure class="block block-image">
-    <img src="${escapeAttr(url)}" alt="${escapeAttr(caption)}" />
-    ${caption ? `<figcaption>${escapeHtml(caption)}</figcaption>` : ''}
-  </figure>`;
+  const { srcAttr, extraAttr = '' } = resolver.resolve(url);
+  return `<figure class="block block-image"><img src="${escapeAttr(srcAttr)}"${extraAttr} alt="${escapeAttr(caption)}" />${caption ? `<figcaption>${escapeHtml(caption)}</figcaption>` : ''}</figure>`;
 }
 
-function renderVideoBlock(block: Block): string {
+function renderVideoBlock(block: Block, resolver: MediaResolver): string {
   const url = (block.data.url as string) || '';
   const caption = (block.data.caption as string) || '';
   if (!url) return '';
-  return `<figure class="block block-video">
-    <video controls><source src="${escapeAttr(url)}"></video>
-    ${caption ? `<figcaption>${escapeHtml(caption)}</figcaption>` : ''}
-  </figure>`;
+  const { srcAttr, extraAttr = '' } = resolver.resolve(url);
+  return `<figure class="block block-video"><video controls><source src="${escapeAttr(srcAttr)}"${extraAttr}></video>${caption ? `<figcaption>${escapeHtml(caption)}</figcaption>` : ''}</figure>`;
 }
 
-function renderAudioBlock(block: Block): string {
+function renderAudioBlock(block: Block, resolver: MediaResolver): string {
   const url = (block.data.url as string) || '';
   const caption = (block.data.caption as string) || '';
   if (!url) return '';
-  return `<figure class="block block-audio">
-    <audio controls src="${escapeAttr(url)}"></audio>
-    ${caption ? `<figcaption>${escapeHtml(caption)}</figcaption>` : ''}
-  </figure>`;
+  const { srcAttr, extraAttr = '' } = resolver.resolve(url);
+  return `<figure class="block block-audio"><audio controls src="${escapeAttr(srcAttr)}"${extraAttr}></audio>${caption ? `<figcaption>${escapeHtml(caption)}</figcaption>` : ''}</figure>`;
 }
 
-function renderDrawingBlock(block: Block): string {
+function renderDrawingBlock(block: Block, resolver: MediaResolver): string {
   const dataUrl = (block.data.dataUrl as string) || '';
   if (!dataUrl) return '';
-  return `<figure class="block block-drawing">
-    <img src="${escapeAttr(dataUrl)}" alt="Drawing" />
-  </figure>`;
+  const { srcAttr, extraAttr = '' } = resolver.resolve(dataUrl);
+  return `<figure class="block block-drawing"><img src="${escapeAttr(srcAttr)}"${extraAttr} alt="Drawing" /></figure>`;
 }
 
 function renderTableBlock(block: Block): string {
@@ -127,28 +226,19 @@ function renderTableBlock(block: Block): string {
     )
     .join('');
 
-  return `<table class="block block-table">
-    <thead><tr>${headerRow}</tr></thead>
-    <tbody>${bodyRows}</tbody>
-  </table>`;
+  return `<table class="block block-table"><thead><tr>${headerRow}</tr></thead><tbody>${bodyRows}</tbody></table>`;
 }
 
 function renderCodeBlock(block: Block): string {
   const code = (block.data.code as string) || '';
   const language = (block.data.language as string) || 'plaintext';
-  return `<div class="block block-code">
-    <div class="code-lang">${escapeHtml(language)}</div>
-    <pre><code>${escapeHtml(code)}</code></pre>
-  </div>`;
+  return `<div class="block block-code"><div class="code-lang">${escapeHtml(language)}</div><pre><code>${escapeHtml(code)}</code></pre></div>`;
 }
 
 function renderQuoteBlock(block: Block): string {
   const text = (block.data.text as string) || '';
   const author = (block.data.author as string) || '';
-  return `<blockquote class="block block-quote">
-    <p>${escapeHtml(text)}</p>
-    ${author ? `<cite>— ${escapeHtml(author)}</cite>` : ''}
-  </blockquote>`;
+  return `<blockquote class="block block-quote"><p>${escapeHtml(text)}</p>${author ? `<cite>— ${escapeHtml(author)}</cite>` : ''}</blockquote>`;
 }
 
 function renderChecklistBlock(block: Block): string {
@@ -156,10 +246,7 @@ function renderChecklistBlock(block: Block): string {
   const listItems = items
     .map(
       (item) =>
-        `<li class="${item.checked ? 'checked' : ''}">
-          <span class="checkbox">${item.checked ? '✓' : ''}</span>
-          <span>${escapeHtml(item.text)}</span>
-        </li>`
+        `<li class="${item.checked ? 'checked' : ''}"><span class="checkbox">${item.checked ? '✓' : ''}</span><span>${escapeHtml(item.text)}</span></li>`
     )
     .join('');
   return `<ul class="block block-checklist">${listItems}</ul>`;
@@ -169,10 +256,7 @@ function renderCalloutBlock(block: Block): string {
   const type = (block.data.type as CalloutType) || 'info';
   const text = (block.data.text as string) || '';
   const emojis: Record<string, string> = { info: 'ℹ️', warning: '⚠️', success: '✅', error: '🚫' };
-  return `<div class="block block-callout callout-${type}">
-    <span class="callout-icon">${emojis[type] || 'ℹ️'}</span>
-    <span>${escapeHtml(text)}</span>
-  </div>`;
+  return `<div class="block block-callout callout-${type}"><span class="callout-icon">${emojis[type] || 'ℹ️'}</span><span>${escapeHtml(text)}</span></div>`;
 }
 
 // --- Helpers ---
@@ -188,6 +272,15 @@ function escapeHtml(str: string): string {
 
 function escapeAttr(str: string): string {
   return str.replace(/"/g, '&quot;');
+}
+
+function minifyCss(css: string): string {
+  return css
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\s+/g, ' ')
+    .replace(/\s*([{:;,}])\s*/g, '$1')
+    .replace(/;}/g, '}')
+    .trim();
 }
 
 // --- Embedded CSS ---
@@ -344,18 +437,30 @@ function getEmbeddedStyles(): string {
   `;
 }
 
-/**
- * Downloads the generated HTML file
- */
-export function downloadHtml(title: string, blocks: Block[]): void {
-  const html = generateHtml(title, blocks);
-  const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+function triggerBlobDownload(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `${title || 'document'}.html`;
+  a.download = filename;
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
+}
+
+/**
+ * Downloads the generated self-contained HTML file (losslessly optimized).
+ */
+export function downloadHtml(title: string, blocks: Block[]): void {
+  const html = generateHtml(title, blocks);
+  const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+  triggerBlobDownload(blob, `${title || 'document'}.html`);
+}
+
+/**
+ * Downloads a lossless ZIP bundle (index.html + media/) without base64 bloat.
+ */
+export async function downloadHtmlZip(title: string, blocks: Block[]): Promise<void> {
+  const zipBlob = await generateHtmlZipBlob(title, blocks);
+  triggerBlobDownload(zipBlob, `${title || 'document'}.zip`);
 }
